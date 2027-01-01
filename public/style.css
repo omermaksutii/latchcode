@@ -24,6 +24,8 @@ code, .mono { font-family: var(--mono); font-size: .92em; }
 main { padding: 32px clamp(18px, 4vw, 48px) 64px; max-width: 1080px; width: 100%; display: grid; gap: 22px; align-content: start; }
 .head { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 20px; display: grid; gap: 16px; min-width: 0; }
+[hidden] { display: none !important; }
+.note button { margin-top: 8px; } .note.row button { margin: 0; }
 .note { border-left: 4px solid var(--brass); padding: 10px 14px; background: var(--panel); }
 button, .btn { font: inherit; font-weight: 550; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 8px 14px; cursor: pointer; }
 button:hover { border-color: var(--dim); }

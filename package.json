@@ -1,6 +1,6 @@
 {
   "name": "latchcode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Self-hosted one-time codes over the official WhatsApp API, SMS and email, with automatic fallback.",
   "license": "MIT",
@@ -18,7 +18,8 @@
     "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/main.ts",
     "dev": "node --watch --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/main.ts",
     "typecheck": "tsc",
-    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts"
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "totp": "node scripts/totp.ts"
   },
   "dependencies": {
     "nodemailer": "^11.4.1"

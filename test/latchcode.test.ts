@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer as createTcpServer, type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, test } from 'node:test';
 import { createApp, createKey } from '../src/apps.ts';
+import { createAlerts } from '../src/alerts.ts';
+import { createCodeService } from '../src/codes.ts';
 import { createChannels, SendError, type Channels, type Message } from '../src/channels.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { openDb, purge } from '../src/db.ts';
-import { mask, parseEmail, parsePhone } from '../src/recipient.ts';
+import { callingCode, mask, parseEmail, parsePhone } from '../src/recipient.ts';
+import { LOCALES } from '../src/i18n.ts';
 import { createHttpServer } from '../src/server.ts';
+import { checkTotp, fromBase32, toBase32, totp } from '../src/totp.ts';
 
 const BASE = { LATCHCODE_SECRET: 's'.repeat(32), ADMIN_PASSWORD: 'correct horse battery' };
 const META = { WHATSAPP_PHONE_NUMBER_ID: '123', WHATSAPP_ACCESS_TOKEN: 'tok', WHATSAPP_TEMPLATE: 'login', WHATSAPP_APP_SECRET: 'appsecret', WHATSAPP_VERIFY_TOKEN: 'verify-me' };
@@ -22,7 +30,12 @@ async function start(opts: { env?: Record<string, string>; app?: Record<string, 
   const fake = (channel: string) => async (m: Message) => { sent.push({ ...m, channel }); return `${channel}-${sent.length}`; };
   const channels = opts.channels ?? { whatsapp: fake('whatsapp'), sms: fake('sms'), email: fake('email') };
   const logs: string[] = [];
-  const server = createHttpServer({ db, config, channels, log: (l) => logs.push(l) });
+  const log = (l: string) => { logs.push(l); };
+  const notices: string[] = [];
+  const fetcher = (async (_url: string, init: RequestInit) => { notices.push(JSON.parse(init.body as string).text); return Response.json({ ok: true }); }) as unknown as typeof fetch;
+  const alerts = createAlerts(config, { fetcher, log });
+  const codes = createCodeService(db, config, channels, alerts, log);
+  const server = createHttpServer({ db, config, channels, codes, alerts, log });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   cleanups.push(() => { server.closeAllConnections(); server.close(); db.close(); });
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -38,7 +51,7 @@ async function start(opts: { env?: Record<string, string>; app?: Record<string, 
     const text = await res.text();
     return { status: res.status, headers: res.headers, text, body: (text.startsWith('{') || text.startsWith('[') ? JSON.parse(text) : {}) as any };
   };
-  return { db, sent, logs, url, app, live, testKey, call };
+  return { db, sent, logs, notices, codes, url, app, live, testKey, call };
 }
 const wrong = (code: string) => (code === '000000' ? '111111' : '000000');
 
@@ -220,7 +233,7 @@ test('provider requests have the right shape, and errors never leak the reply', 
   const calls: { url: string; init: RequestInit }[] = [];
   let reply = () => Response.json({ messages: [{ id: 'wamid.1' }], sid: 'SM1' });
   const fetcher = (async (url: string, init: RequestInit) => { calls.push({ url, init }); return reply(); }) as unknown as typeof fetch;
-  const m = { to: PHONE, code: '012345', appName: 'Acme', minutes: 5 };
+  const m = { to: PHONE, code: '012345', appName: 'Acme', minutes: 5, locale: 'en' as const, domain: null };
   const meta = createChannels(loadConfig({ ...BASE, ...META }), fetcher);
   assert.equal(await meta.whatsapp!(m), 'wamid.1');
   assert.equal(calls[0]!.url, 'https://graph.facebook.com/v24.0/123/messages');
@@ -257,7 +270,7 @@ test('email goes out over SMTP with the app name escaped', async () => {
   await new Promise<void>((r) => smtp.listen(0, '127.0.0.1', r));
   const url = `smtp://127.0.0.1:${(smtp.address() as AddressInfo).port}`;
   const { email } = createChannels(loadConfig({ ...BASE, SMTP_URL: url, EMAIL_FROM: 'Acme <codes@example.com>' }));
-  const m = { to: 'ana@example.com', code: '012345', appName: 'A<b>', minutes: 5 };
+  const m = { to: 'ana@example.com', code: '012345', appName: 'A<b>', minutes: 5, locale: 'en' as const, domain: null };
   assert.ok(await email!(m));
   assert.match(received, /^To: ana@example\.com/m);
   assert.match(received, /^Subject: 012345 is your A<b> code/m);
@@ -286,4 +299,265 @@ test('recipients: strict parsing, masking and removal', async () => {
   assert.equal(t.db.prepare('SELECT COUNT(*) n FROM codes').get()!.n, 1);
   purge(t.db, 7, Date.now() + 8 * 86_400_000);
   assert.equal(t.db.prepare('SELECT COUNT(*) n FROM codes').get()!.n, 0);
+});
+
+// ── 0.2 ──
+
+const TELEGRAM = { ALERT_TELEGRAM_BOT_TOKEN: '1:abc', ALERT_TELEGRAM_CHAT_ID: '42' };
+/** Posts a signed receipt the way Meta does. */
+const receipt = (t: Awaited<ReturnType<typeof start>>, id: string, status: string, code?: number) => {
+  const body = JSON.stringify({ entry: [{ changes: [{ value: { statuses: [{ id, status, ...(code ? { errors: [{ code }] } : {}) }] } }] }] });
+  return t.call('/webhooks/whatsapp', body, { headers: { 'X-Hub-Signature-256': `sha256=${createHmac('sha256', 'appsecret').update(body).digest('hex')}` } });
+};
+
+test('a failed receipt sends a new code on the next channel, under the same id', async () => {
+  const t = await start({ env: META });
+  const { id } = (await t.call('/v1/codes', { phone: PHONE })).body;
+  const old = t.sent[0]!.code;
+  await t.call('/v1/codes/verify', { id, code: wrong(old) });
+  await receipt(t, 'whatsapp-1', 'failed', 131026);
+  await receipt(t, 'whatsapp-1', 'failed', 131026);
+  await t.codes.idle();
+  assert.deepEqual(t.sent.map((m) => m.channel), ['whatsapp', 'sms']);
+  assert.deepEqual([(await t.call(`/v1/codes/${id}`)).body].map((s) => [s.channel, s.status]), [['sms', 'sent']]);
+  if (old !== t.sent[1]!.code) assert.equal((await t.call('/v1/codes/verify', { id, code: old })).body.error.attemptsLeft, 3, 'old code is dead and earlier tries still count');
+  assert.equal((await t.call('/v1/codes/verify', { id, code: t.sent[1]!.code })).body.channel, 'sms');
+});
+
+test('no resend after a code was delivered, used, locked or expired, or when nothing is left', async () => {
+  for (const prepare of ['delivered', 'verified', 'locked', 'expired', 'only'] as const) {
+    const t = await start({ env: META });
+    const { id } = (await t.call('/v1/codes', { phone: PHONE, ...(prepare === 'only' ? { channels: ['whatsapp'] } : {}) })).body;
+    if (prepare === 'delivered') await receipt(t, 'whatsapp-1', 'delivered');
+    if (prepare === 'verified') await t.call('/v1/codes/verify', { id, code: t.sent[0]!.code });
+    if (prepare === 'locked') for (let i = 0; i < 5; i++) await t.call('/v1/codes/verify', { id, code: wrong(t.sent[0]!.code) });
+    if (prepare === 'expired') t.db.prepare('UPDATE codes SET expires_at = 1').run();
+    await receipt(t, 'whatsapp-1', 'failed', 131026);
+    await t.codes.idle();
+    assert.equal(t.sent.length, 1, prepare);
+  }
+});
+
+test('the webhook answers before the resend is done, and the code waits meanwhile', async () => {
+  let release = () => {};
+  const t = await start({ env: META, channels: {
+    whatsapp: async () => 'wamid.1',
+    sms: () => new Promise((r) => { release = () => r(null); }),
+  } });
+  const { id } = (await t.call('/v1/codes', { phone: PHONE })).body;
+  assert.equal((await receipt(t, 'wamid.1', 'failed', 131026)).status, 200);
+  assert.equal((await t.call('/v1/codes/verify', { id, code: '123456' })).body.error.code, 'resending');
+  release();
+  await t.codes.idle();
+  assert.equal((await t.call(`/v1/codes/${id}`)).body.status, 'sent');
+});
+
+test('a failure that arrives before the message id is saved still causes a resend', async () => {
+  const sent: string[] = [];
+  const t = await start({ env: META, channels: {
+    whatsapp: async () => { await receipt(t, 'wamid.fast', 'failed', 131026); return 'wamid.fast'; },
+    sms: async () => { sent.push('sms'); return null; },
+  } });
+  await t.call('/v1/codes', { phone: PHONE });
+  await t.codes.idle();
+  assert.deepEqual(sent, ['sms']);
+});
+
+test('when every resend fails the code is closed', async () => {
+  const t = await start({ env: META, channels: { whatsapp: async () => 'w1', sms: async () => { throw new SendError('sms gateway: HTTP 500'); } } });
+  const { id } = (await t.call('/v1/codes', { phone: PHONE })).body;
+  await receipt(t, 'w1', 'failed', 131026);
+  await t.codes.idle();
+  assert.equal((await t.call('/v1/codes/verify', { id, code: '123456' })).body.error.code, 'not_delivered');
+  assert.equal((await t.call('/v1/codes', { phone: PHONE, channels: ['whatsapp'] })).status, 201, 'the person can ask again at once');
+});
+
+test('another channel skips the cooldown, the same one does not, also in parallel', async () => {
+  const t = await start({ env: { RECIPIENT_PER_HOUR: '3' } });
+  const both = { phone: PHONE, email: 'ana@example.com' };
+  const ask = async (channels?: string[]) => { const r = await t.call('/v1/codes', { ...both, ...(channels ? { channels } : {}) }); return r.body.error?.code ?? r.body.channel; };
+  assert.equal(await ask(), 'whatsapp');
+  assert.equal(await ask(), 'cooldown');
+  const sms = await Promise.all(Array.from({ length: 6 }, () => ask(['sms'])));
+  assert.equal(sms.filter((c) => c === 'sms').length, 1);
+  assert.equal(await ask(['email']), 'email');
+  t.db.prepare('UPDATE codes SET sent_at = sent_at - 61000').run();
+  assert.equal(await ask(['sms']), 'recipient_limit');
+});
+
+test('a fallback never lands on a channel that was just used', async () => {
+  let fail = () => {}, count = 0;
+  const t = await start({ channels: {
+    whatsapp: () => new Promise((_, reject) => { fail = () => reject(new SendError('whatsapp: HTTP 500')); }),
+    sms: async () => { count++; return null; },
+  } });
+  const slow = t.call('/v1/codes', { phone: PHONE, channels: ['whatsapp', 'sms'] });
+  while (!(t.db.prepare('SELECT COUNT(*) n FROM codes').get() as any).n) await new Promise((r) => setTimeout(r, 5));
+  assert.equal((await t.call('/v1/codes', { phone: PHONE, channels: ['sms'] })).body.channel, 'sms');
+  fail();
+  assert.equal((await slow).body.error.code, 'send_failed');
+  assert.equal(count, 1);
+});
+
+test('a fallback holds both the channel it asked for and the one it used', async () => {
+  const t = await start({ channels: { whatsapp: async () => { throw new SendError('whatsapp: HTTP 500'); }, sms: async () => null } });
+  assert.equal((await t.call('/v1/codes', { phone: PHONE })).body.channel, 'sms');
+  assert.equal((await t.call('/v1/codes', { phone: PHONE })).body.error.code, 'cooldown');
+});
+
+test('a 0.1 database is upgraded with its data, once', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'latchcode-'));
+  const path = join(dir, 'old.db');
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE apps (id TEXT PRIMARY KEY, name TEXT NOT NULL, channels TEXT NOT NULL, code_length INTEGER NOT NULL, ttl_seconds INTEGER NOT NULL, allowed_prefixes TEXT NOT NULL, hourly_limit INTEGER NOT NULL, created_at INTEGER NOT NULL) STRICT;
+    CREATE TABLE codes (id TEXT PRIMARY KEY, app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE, mode TEXT NOT NULL, phone TEXT, email TEXT, ip TEXT, channel TEXT, hash TEXT, status TEXT NOT NULL CHECK (status IN ('sending','sent','verified','locked','failed')), attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, provider_id TEXT, delivery TEXT, error TEXT) STRICT;
+    INSERT INTO apps VALUES ('app_1', 'Old', '["sms"]', 6, 300, '[]', 200, 1);
+    INSERT INTO codes (id, app_id, mode, phone, channel, hash, status, created_at, expires_at) VALUES ('vrf_1', 'app_1', 'live', '+38970123456', 'sms', 'ab', 'sent', 1, 2);`);
+  old.close();
+  for (let i = 0; i < 2; i++) {
+    const db = openDb(path);
+    assert.deepEqual({ ...db.prepare('SELECT a.name, a.locale, a.domain, c.phone FROM apps a JOIN codes c ON c.app_id = a.id').get() }, { name: 'Old', locale: 'en', domain: null, phone: PHONE });
+    assert.equal(createApp(db, { name: 'New', locale: 'de' }).locale, 'de');
+    db.close();
+  }
+  const newer = new DatabaseSync(path); newer.exec('PRAGMA user_version = 99'); newer.close();
+  assert.throws(() => openDb(path), /newer Latchcode/);
+  rmSync(dir, { recursive: true });
+});
+
+test('TOTP matches the RFC 6238 vectors and refuses a used step', () => {
+  const key = Buffer.from('12345678901234567890');
+  for (const [seconds, code] of [[59, '94287082'], [1111111109, '07081804'], [1111111111, '14050471'], [1234567890, '89005924'], [2000000000, '69279037'], [20000000000, '65353130']] as const) {
+    assert.equal(totp(key, Math.floor(seconds / 30), 8), code);
+  }
+  assert.deepEqual(fromBase32(toBase32(key)), key);
+  const now = 1_700_000_000_000, step = Math.floor(now / 30_000);
+  assert.equal(checkTotp(key, totp(key, step), 0, now), step);
+  assert.equal(checkTotp(key, totp(key, step), step, now), null);
+  assert.equal(checkTotp(key, totp(key, step - 2), 0, now), null);
+});
+
+test('two-step login needs a fresh code, and guessing is limited across addresses', async () => {
+  const key = Buffer.from('12345678901234567890');
+  const t = await start({ env: { ADMIN_TOTP_SECRET: toBase32(key), TRUST_PROXY: 'true' } });
+  let n = 0;
+  const login = async (code?: string, password = BASE.ADMIN_PASSWORD) => {
+    const r = await t.call('/admin/login', { password, code }, { headers: { 'X-Forwarded-For': `203.0.113.${++n}` } });
+    return r.body.error?.code ?? r.status;
+  };
+  const now = () => totp(key, Math.floor(Date.now() / 30_000));
+  const code = now();
+  assert.equal(await login(code, 'nope'), 'wrong_password');
+  assert.equal(await login(), 'code_required');
+  assert.equal(await login(code), 200);
+  assert.equal(await login(code), 'wrong_login_code', 'the same code again');
+  for (let i = 0; i < 9; i++) assert.equal(await login('abcdef'), 'wrong_login_code');
+  assert.equal(await login('abcdef'), 'login_limit');
+  assert.equal(await login(code, 'nope'), 'wrong_password', 'someone without the password cannot see or cause that limit');
+});
+
+test('warns once about a proxy that is not trusted', async () => {
+  const t = await start();
+  for (let i = 0; i < 2; i++) await t.call('/healthz', undefined, { headers: { 'X-Forwarded-For': '203.0.113.9' } });
+  assert.equal(t.logs.filter((l) => l.includes('TRUST_PROXY')).length, 1);
+  const Cookie = (await t.call('/admin/login', { password: BASE.ADMIN_PASSWORD })).headers.get('set-cookie')!.split(';')[0]!;
+  assert.equal((await t.call('/admin/overview', undefined, { headers: { Cookie } })).body.proxyIgnored, true);
+});
+
+test('the language comes from the request, then the app', async () => {
+  const t = await start({ app: { locale: 'sq' }, env: { COOLDOWN_SECONDS: '0', RECIPIENT_PER_HOUR: '9' } });
+  for (const locale of ['de-CH', 'mk_MK', 'xx', undefined]) assert.equal((await t.call('/v1/codes', { phone: PHONE, locale })).status, 201);
+  assert.deepEqual(t.sent.map((m) => m.locale), ['de', 'mk', 'sq', 'sq']);
+  assert.equal((await t.call('/v1/codes', { phone: PHONE, locale: 5 })).body.error.code, 'invalid_locale');
+  assert.throws(() => createApp(t.db, { name: 'x', locale: 'xx' }), /locale/);
+});
+
+test('every language has the code, name and minutes, and SMS ends with the autofill line', async () => {
+  const bodies: any[] = [];
+  const fetcher = (async (_u: string, init: RequestInit) => { bodies.push(JSON.parse(init.body as string)); return Response.json({}); }) as unknown as typeof fetch;
+  const { sms, whatsapp } = createChannels(loadConfig({ ...BASE, ...META, SMS_HTTP_URL: 'https://sms.example/send', SMS_HTTP_SECRET: 'k', WHATSAPP_TEMPLATE_LANGUAGES: 'de:de, en:en_GB' }), fetcher);
+  for (const locale of LOCALES) {
+    await sms!({ to: PHONE, code: '012345', appName: '$& Acme', minutes: 7, locale, domain: 'example.com' });
+    const [line, blank, last] = bodies.at(-1).text.split('\n');
+    for (const part of ['012345', '$& Acme', '7']) assert.ok(line.includes(part), `${locale}: ${line}`);
+    assert.deepEqual([blank, last], ['', '@example.com #012345']);
+  }
+  for (const [locale, expected] of [['de', 'de'], ['en', 'en_GB'], ['mk', 'en_US']] as const) {
+    await whatsapp!({ to: PHONE, code: '012345', appName: 'Acme', minutes: 5, locale, domain: null });
+    assert.equal(bodies.at(-1).template.language.code, expected);
+  }
+  assert.throws(() => loadConfig({ ...BASE, WHATSAPP_TEMPLATE_LANGUAGES: 'xx:xx' }), /should look like/);
+});
+
+test('the autofill domain must be a plain domain, and can be cleared', async () => {
+  const t = await start();
+  for (const domain of ['https://example.com', 'example.com/login', 'example', 'a b.com', 'example.com\n@evil.com', '-a.com', '1.2.3.4']) assert.throws(() => createApp(t.db, { name: 'x', domain }), /domain/, domain);
+  assert.equal(createApp(t.db, { name: 'x', domain: 'login.example.co.uk' }).domain, 'login.example.co.uk');
+  assert.equal(createApp(t.db, { name: 'x', domain: '' }).domain, null);
+});
+
+test('calling codes', () => {
+  for (const [phone, code] of [['+38970123456', '+389'], ['+4915112345678', '+49'], ['+12125550100', '+1'], ['+18765550100', '+1876'], ['+77011234567', '+7'], ['+8801712345678', '+880']] as const) assert.equal(callingCode(phone), code);
+});
+
+test('a country with many unused codes is paused, reported and can be resumed', async () => {
+  const t = await start({ env: { ...TELEGRAM, FRAUD_MIN_CODES: '20' }, app: { hourlyLimit: 1000 } });
+  const add = (n: number, prefix: string, status: string, expires = 1, extra = '') => {
+    for (let i = 0; i < n; i++) {
+      t.db.prepare(`INSERT INTO codes (id, app_id, mode, phone, country, channel, status, delivery, created_at, expires_at) VALUES (?, ?, 'live', ?, ?, 'sms', ?, ?, ?, ?)`)
+        .run(`x${Math.random()}`, t.app.id, `${prefix}1${i}`, prefix, status, extra || null, Date.now() - 600_000, expires);
+    }
+  };
+  const ask = async (phone: string, more = {}) => { const r = await t.call('/v1/codes', { phone, ...more }); return r.body.error?.code ?? r.body.channel; };
+  add(19, '+880', 'sent'); add(30, '+880', 'sent', Date.now() + 60_000); add(30, '+880', 'sent', 1, 'failed'); add(30, '+880', 'failed');
+  assert.equal(await ask('+8801712345678'), 'whatsapp', 'codes that are still valid or never arrived are not judged');
+  add(18, '+49', 'sent'); add(2, '+49', 'verified');
+  assert.equal(await ask('+4915112345678'), 'whatsapp', 'exactly 10% used is allowed');
+  add(1, '+880', 'locked');
+  assert.equal(await ask('+8801712345679'), 'country_paused');
+  assert.equal(await ask('+8801712345679', { email: 'a@example.com' }), 'email', 'email still works');
+  assert.equal(await ask('+38970123456'), 'whatsapp', 'other countries still work');
+  assert.equal(t.notices.length, 1);
+  assert.match(t.notices[0]!, /\+880 are paused for Acme: only 0 of the last 20/);
+
+  const Cookie = (await t.call('/admin/login', { password: BASE.ADMIN_PASSWORD })).headers.get('set-cookie')!.split(';')[0]!;
+  assert.equal((await t.call('/admin/apps', undefined, { headers: { Cookie } })).body[0].paused[0].country, '+880');
+  assert.equal((await t.call('/admin/overview', undefined, { headers: { Cookie } })).body.paused.length, 1);
+  assert.equal((await t.call(`/admin/apps/${t.app.id}/resume`, { country: '+880' }, { headers: { Cookie } })).status, 200);
+  assert.equal((await t.call(`/admin/apps/${t.app.id}/resume`, { country: '+880' }, { headers: { Cookie } })).status, 404);
+  assert.equal(await ask('+8801712345680'), 'whatsapp', 'old codes do not pause it again');
+});
+
+test('a channel that keeps failing raises one alert without codes or numbers', async () => {
+  let broken = true, code = '';
+  const t = await start({ env: TELEGRAM, channels: { sms: async (m) => { code = m.code; if (broken) throw new SendError('twilio: HTTP 401'); return null; } } });
+  const send = (i: number) => t.call('/v1/codes', { phone: `+3897000000${i}` });
+  for (let i = 0; i < 4; i++) await send(i);
+  broken = false; await send(4); broken = true;
+  for (let i = 5; i < 9; i++) await send(i);
+  assert.equal(t.notices.length, 0, 'a success in between starts the count again');
+  for (let i = 1; i < 4; i++) await send(i);
+  assert.deepEqual(t.notices, ['Latchcode: sms sending failed 5 times in a row. Last error: twilio: HTTP 401']);
+  assert.ok(!t.notices[0]!.includes(code));
+});
+
+test('people without WhatsApp do not count as a broken channel, real delivery errors do', async () => {
+  const t = await start({ env: { ...META, ...TELEGRAM } });
+  for (const [error, notices] of [[131026, 0], [131042, 1]] as const) {
+    for (let i = 0; i < 5; i++) {
+      await t.call('/v1/codes', { phone: `+38970${error}${i}` });
+      await receipt(t, `whatsapp-${t.sent.length}`, 'failed', error);
+      await t.codes.idle();
+    }
+    assert.equal(t.notices.length, notices);
+  }
+});
+
+test('an alert that cannot be delivered breaks nothing and keeps the bot token out of the log', async () => {
+  const logs: string[] = [];
+  const alerts = createAlerts(loadConfig({ ...BASE, ...TELEGRAM }), { fetcher: (async () => { throw new Error('https://api.telegram.org/bot1:abc'); }) as unknown as typeof fetch, log: (l) => logs.push(l) });
+  alerts.notify('a', 'text'); alerts.notify('a', 'text');
+  await alerts.idle();
+  assert.deepEqual(logs, ['[alert] not delivered: telegram: could not connect']);
+  assert.throws(() => loadConfig({ ...BASE, ALERT_EMAIL: 'me@example.com' }), /ALERT_EMAIL needs/);
 });

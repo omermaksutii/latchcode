@@ -1,8 +1,9 @@
 import { createHmac } from 'node:crypto';
 import nodemailer from 'nodemailer';
 import type { ChannelName, Config } from './config.ts';
+import { texts, type Locale } from './i18n.ts';
 
-export interface Message { to: string; code: string; appName: string; minutes: number }
+export interface Message { to: string; code: string; appName: string; minutes: number; locale: Locale; domain: string | null }
 /** Sends one message. Returns the provider's message id when it has one. */
 export type Send = (m: Message) => Promise<string | null>;
 export type Channels = Partial<Record<ChannelName, Send>>;
@@ -12,10 +13,12 @@ export class SendError extends Error {}
 
 const TIMEOUT_MS = 10_000;
 
-const smsText = (m: Message) => `${m.code} is your ${m.appName} code. It expires in ${m.minutes} min. Don't share it with anyone.`;
+const words = (m: Message) => ({ code: m.code, app: m.appName, min: m.minutes });
+/** The last line lets phones fill in the code, and only on that website: https://wicg.github.io/sms-one-time-codes/ */
+const smsText = (m: Message) => `${texts(m.locale).sms(words(m))}${m.domain ? `\n\n@${m.domain} #${m.code}` : ''}`;
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
-async function post(fetcher: typeof fetch, name: string, url: string, init: RequestInit): Promise<Record<string, any>> {
+export async function post(fetcher: typeof fetch, name: string, url: string, init: RequestInit): Promise<Record<string, any>> {
   let res: Response;
   try {
     res = await fetcher(url, { ...init, method: 'POST', redirect: 'error', signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -28,6 +31,20 @@ async function post(fetcher: typeof fetch, name: string, url: string, init: Requ
     throw new SendError(`${name}: HTTP ${res.status}${Number.isInteger(code) ? `, error ${code}` : ''}`);
   }
   return body ?? {};
+}
+
+export function createMailer({ smtpUrl, from }: { smtpUrl: string; from: string }) {
+  const transport = nodemailer.createTransport({
+    url: smtpUrl, connectionTimeout: TIMEOUT_MS, greetingTimeout: TIMEOUT_MS, socketTimeout: TIMEOUT_MS,
+  });
+  return async (mail: { to: string; subject: string; text: string; html?: string }): Promise<string | null> => {
+    try {
+      return (await transport.sendMail({ from, ...mail })).messageId ?? null;
+    } catch (e) {
+      const { code, responseCode } = e as { code?: string; responseCode?: number };
+      throw new SendError(`smtp: ${code ?? 'failed'}${responseCode ? ` ${responseCode}` : ''}`);
+    }
+  };
 }
 
 export function createChannels(config: Config, fetcher: typeof fetch = fetch, print: (line: string) => void = console.log): Channels {
@@ -50,7 +67,7 @@ export function createChannels(config: Config, fetcher: typeof fetch = fetch, pr
         body: JSON.stringify({
           messaging_product: 'whatsapp', recipient_type: 'individual', to: m.to.slice(1), type: 'template',
           template: {
-            name: whatsapp.template, language: { code: whatsapp.language },
+            name: whatsapp.template, language: { code: whatsapp.languages[m.locale] ?? whatsapp.language },
             components: [
               { type: 'body', parameters: [{ type: 'text', text: m.code }] },
               { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: m.code }] },
@@ -84,21 +101,13 @@ export function createChannels(config: Config, fetcher: typeof fetch = fetch, pr
   }
 
   if (email) {
-    const transport = nodemailer.createTransport({
-      url: email.smtpUrl, connectionTimeout: TIMEOUT_MS, greetingTimeout: TIMEOUT_MS, socketTimeout: TIMEOUT_MS,
-    });
-    channels.email = async (m) => {
-      try {
-        const info = await transport.sendMail({
-          from: email.from, to: m.to, subject: `${m.code} is your ${m.appName} code`,
-          text: `${m.code}\n\nThis is your ${m.appName} code. It expires in ${m.minutes} minutes.\nIf you didn't ask for it, you can ignore this email. Never share this code.`,
-          html: `<div style="font-family:system-ui,sans-serif;max-width:440px;padding:24px;color:#17211d"><p>Your ${escapeHtml(m.appName)} code is:</p><p style="font:600 34px ui-monospace,monospace;letter-spacing:6px;margin:20px 0">${m.code}</p><p>It expires in ${m.minutes} minutes.</p><p style="color:#5d6b65;font-size:14px">If you didn't ask for it, you can ignore this email. Never share this code.</p></div>`,
-        });
-        return info.messageId ?? null;
-      } catch (e) {
-        const { code, responseCode } = e as { code?: string; responseCode?: number };
-        throw new SendError(`smtp: ${code ?? 'failed'}${responseCode ? ` ${responseCode}` : ''}`);
-      }
+    const mail = createMailer(email);
+    channels.email = (m) => {
+      const t = texts(m.locale), w = words(m);
+      return mail({
+        to: m.to, subject: t.subject(w), text: `${t.intro(w)}\n\n${m.code}\n\n${t.expiry(w)}\n${t.ignore}`,
+        html: `<div lang="${m.locale}" style="font-family:system-ui,sans-serif;max-width:440px;padding:24px;color:#17211d"><p>${escapeHtml(t.intro(w))}</p><p style="font:600 34px ui-monospace,monospace;letter-spacing:6px;margin:20px 0">${m.code}</p><p>${escapeHtml(t.expiry(w))}</p><p style="color:#5d6b65;font-size:14px">${escapeHtml(t.ignore)}</p></div>`,
+      });
     };
   }
   return channels;

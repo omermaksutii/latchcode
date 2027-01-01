@@ -1,6 +1,7 @@
 services:
   latchcode:
-    build: .
+    # To run your own changes, replace this line with "build: ."
+    image: ghcr.io/omermaksutii/latchcode:0.2
     restart: unless-stopped
     env_file: .env
     environment:
