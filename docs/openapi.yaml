@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Latchcode API
-  version: 0.1.0
+  version: 0.2.0
   license: { name: MIT, identifier: MIT }
 servers: [{ url: http://localhost:4600 }]
 security: [{ key: [] }]
@@ -21,6 +21,7 @@ paths:
                 email: { type: string, format: email }
                 channels: { type: array, items: { $ref: "#/components/schemas/Channel" }, description: "Overrides the app's order. Only channels the app allows." }
                 ip: { type: string, description: "The visitor's IP address, for the per-IP limit." }
+                locale: { type: string, example: "de-CH", description: "Message language. Unsupported ones use the app's language." }
       responses:
         "201":
           description: Sent
@@ -71,6 +72,25 @@ paths:
         "410": { $ref: "#/components/responses/Error" }
         "422": { $ref: "#/components/responses/Error" }
         "429": { $ref: "#/components/responses/Error" }
+  /v1/codes/{id}:
+    get:
+      summary: See where a code stands
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: Status. The channel changes if the code was sent again another way.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, status, channel, expiresAt]
+                properties:
+                  id: { type: string }
+                  status: { type: string, enum: [sending, sent, verified, locked, failed, expired] }
+                  channel: { $ref: "#/components/schemas/Channel" }
+                  expiresAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
 components:
   securitySchemes:
     key: { type: http, scheme: bearer, description: "lc_live_… or lc_test_…" }

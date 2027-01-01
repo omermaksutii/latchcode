@@ -25,3 +25,15 @@ export function mask(value: string): string {
   if (at > 0) return `${value[0]}•••${value.slice(at)}`;
   return `${value.slice(0, 4)}•••${value.slice(-2)}`;
 }
+
+const TWO_DIGITS = new Set('20 27 30 31 32 33 34 36 39 40 41 43 44 45 46 47 48 49 51 52 53 54 55 56 57 58 60 61 62 63 64 65 66 81 82 84 86 90 91 92 93 94 95 98'.split(' '));
+/** Countries that share +1 with the US and Canada. They are common targets of SMS fraud, so they are told apart. */
+const ISLANDS = new Set('242 246 264 268 284 340 345 441 473 649 658 664 670 671 684 721 758 767 784 787 809 829 849 868 869 876 939'.split(' '));
+
+/** The calling code of a full number: "+389", "+49", "+1", or "+1876" for Jamaica. */
+export function callingCode(phone: string): string {
+  const d = phone.slice(1);
+  if (d[0] === '1') return ISLANDS.has(d.slice(1, 4)) ? `+${d.slice(0, 4)}` : '+1';
+  if (d[0] === '7') return '+7';
+  return `+${d.slice(0, TWO_DIGITS.has(d.slice(0, 2)) ? 2 : 3)}`;
+}

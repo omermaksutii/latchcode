@@ -1,6 +1,7 @@
 const root = document.getElementById('root');
 const toastBox = document.getElementById('toast');
 const CHANNEL = { whatsapp: 'WhatsApp', sms: 'SMS', email: 'Email' };
+const LANGUAGE = { en: 'English', sq: 'Shqip', mk: 'Македонски', de: 'Deutsch', fr: 'Français', it: 'Italiano', es: 'Español', tr: 'Türkçe' };
 
 /** Builds elements from text only, so nothing from the server is ever parsed as HTML. */
 function h(tag, props = {}, ...children) {
@@ -58,9 +59,19 @@ const brand = () => h('div', { class: 'brand' }, h('img', { src: '/icon.svg', al
 function showLogin() {
   const err = errorBox();
   const password = h('input', { type: 'password', autocomplete: 'current-password', required: true, autofocus: true });
+  const code = h('input', { inputmode: 'numeric', autocomplete: 'one-time-code', maxlength: 7 });
+  const second = h('label', { hidden: true }, 'Code from your authenticator app', code);
+  const login = async () => {
+    try { await api('login', { password: password.value, ...(code.value ? { code: code.value } : {}) }); } catch (e) {
+      if (e.code === 'code_required' || e.code === 'wrong_login_code') { second.hidden = false; code.value = ''; code.focus(); }
+      if (e.code !== 'code_required') throw e;
+      return;
+    }
+    go('overview');
+  };
   root.replaceChildren(h('div', { class: 'login' }, h('div', { class: 'panel' }, brand(),
-    h('form', { onsubmit: act(async () => { await api('login', { password: password.value }); go('overview'); }, err) },
-      h('label', {}, 'Dashboard password', password), err, h('button', { class: 'main' }, 'Log in')),
+    h('form', { onsubmit: act(login, err) },
+      h('label', {}, 'Dashboard password', password), second, err, h('button', { class: 'main' }, 'Log in')),
     h('p', { class: 'hint' }, 'It is the ADMIN_PASSWORD in your .env file.'))));
   password.focus();
 }
@@ -73,13 +84,16 @@ async function overview() {
   return [
     h('div', { class: 'head' }, h('h1', {}, 'Last 24 hours')),
     o.dev && h('p', { class: 'note' }, 'Dev mode is on: codes are printed in the terminal, not sent.'),
+    o.proxyIgnored && h('p', { class: 'note' }, 'Requests come through a proxy, but TRUST_PROXY is off. Everyone counts as one visitor, so a stranger can lock your login. If the proxy is yours, set TRUST_PROXY=true in .env and restart.'),
+    o.paused.length > 0 && h('div', { class: 'note' }, h('p', {}, `Paused for possible SMS fraud: ${o.paused.map((p) => `${p.country} in ${p.app} (${p.used} of ${p.sent} codes used)`).join(', ')}.`), h('button', { onclick: () => go('apps') }, 'Review in Apps')),
     h('section', { class: 'panel' }, h('div', { class: 'figures' },
       figure(t.sent, 'codes sent'), figure(t.verified, 'verified'), figure(rate, 'of sent codes used'), figure(t.failed, 'could not be sent'))),
     h('section', { class: 'panel' }, h('h2', {}, 'Channels'), h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, ['Channel', 'Status', 'Sent', 'Verified'].map((x) => h('th', {}, x)))),
       h('tbody', {}, o.channels.map((c) => h('tr', {}, h('td', {}, CHANNEL[c.name]),
         h('td', { class: `st ${c.ready ? 'ready' : 'off'}` }, c.ready ? 'Ready' : 'Not set up'), h('td', { class: 'mono' }, String(c.sent)), h('td', { class: 'mono' }, String(c.verified))))))),
-      h('p', { class: 'hint' }, 'Channels are set up in the .env file. ', o.receipts ? 'WhatsApp delivery receipts are on.' : 'WhatsApp delivery receipts are off.')),
+      h('p', { class: 'hint' }, 'Channels are set up in the .env file. ', o.receipts ? 'WhatsApp delivery receipts are on.' : 'WhatsApp delivery receipts are off, so people without WhatsApp may get no code.'),
+      h('p', { class: 'hint' }, o.alerts ? 'Alerts are on. ' : 'Alerts are off. ', o.twoStep ? 'Two-step login is on.' : 'Two-step login is off.')),
   ];
 }
 
@@ -97,20 +111,25 @@ function appForm(app, done) {
   const length = number(app?.codeLength ?? 6, 6, 8);
   const ttl = number(Math.round((app?.ttlSeconds ?? 300) / 60), 1, 30);
   const cap = number(app?.hourlyLimit ?? 200, 1, 1000000);
+  const locale = h('select', {}, Object.entries(LANGUAGE).map(([v, text]) => h('option', { value: v }, text)));
+  locale.value = app?.locale ?? 'en';
+  const domain = h('input', { value: app?.domain ?? '', placeholder: 'example.com' });
   const prefixes = h('input', { value: app?.allowedPrefixes.join(' ') ?? '', placeholder: '+389 +383 +49' });
   return h('form', { onsubmit: act(async () => {
-    const body = { name: name.value, channels: order.value.split(','), codeLength: +length.value, ttlSeconds: ttl.value * 60, hourlyLimit: +cap.value, allowedPrefixes: prefixes.value.split(/[\s,]+/).filter(Boolean) };
+    const body = { name: name.value, channels: order.value.split(','), codeLength: +length.value, ttlSeconds: ttl.value * 60, hourlyLimit: +cap.value, locale: locale.value, domain: domain.value.trim().toLowerCase(), allowedPrefixes: prefixes.value.split(/[\s,]+/).filter(Boolean) };
     await api(app ? `apps/${app.id}` : 'apps', body, app ? 'PATCH' : 'POST');
     toast(app ? 'Changes saved' : 'App created');
     await done();
   }, err) },
   h('div', { class: 'fields' },
     h('label', {}, 'Name', name, h('small', {}, 'People see this in the message.')),
-    h('label', { class: 'wide' }, 'Send by', order, h('small', {}, 'The next one is used if sending fails.')),
+    h('label', { class: 'wide' }, 'Send by', order, h('small', {}, 'The next one is used if sending or delivery fails.')),
     h('label', {}, 'Code length', length),
     h('label', {}, 'Valid for (minutes)', ttl),
     h('label', {}, 'Most codes per hour', cap, h('small', {}, 'Caps your bill if someone abuses your form.')),
-    h('label', {}, 'Allowed calling codes', prefixes, h('small', {}, 'Empty allows every country.'))),
+    h('label', {}, 'Allowed calling codes', prefixes, h('small', {}, 'Empty allows every country.')),
+    h('label', {}, 'Main language', locale, h('small', {}, 'Used when a request names none.')),
+    h('label', {}, 'Website for SMS autofill', domain, h('small', {}, 'Optional. Phones then fill in the code there.'))),
   err, h('div', { class: 'row' }, h('button', { class: 'main' }, app ? 'Save changes' : 'Create app')));
 }
 
@@ -133,6 +152,8 @@ async function apps() {
       h('td', {}, h('button', { class: 'bad', onclick: act(async () => { if (!confirm(`Revoke ${k.hint}? Anything using it stops working at once.`)) return; await api(`keys/${k.id}`, null, 'DELETE'); toast('Key revoked'); await refresh(); }) }, 'Revoke')))));
     return h('section', { class: 'panel' },
       h('div', { class: 'row between' }, h('h2', {}, app.name), h('div', { class: 'row' }, h('button', { onclick: makeKey('live') }, 'New live key'), h('button', { onclick: makeKey('test') }, 'New test key'))),
+      app.paused.map((p) => h('div', { class: 'note row between' }, h('p', {}, h('strong', {}, `${p.country} is paused. `), `Only ${p.used} of ${p.sent} codes were used, which looks like SMS fraud.`),
+        h('button', { onclick: act(async () => { await api(`apps/${app.id}/resume`, { country: p.country }); toast(`${p.country} resumed`); await refresh(); }) }, 'Resume'))),
       secret,
       h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['API key', 'Created', 'Last used', ''].map((x) => h('th', {}, x)))), keys)),
       !app.keys.length && none,
@@ -153,9 +174,10 @@ async function tryIt() {
   const app = h('select', {}, list.map((a) => h('option', { value: a.id }, a.name)));
   const phone = h('input', { type: 'tel', placeholder: '+38970123456' });
   const email = h('input', { type: 'email', placeholder: 'you@example.com' });
+  const lang = h('select', {}, h('option', { value: '' }, "The app's language"), Object.entries(LANGUAGE).map(([v, text]) => h('option', { value: v }, text)));
   const step = h('div');
   const send = act(async () => {
-    const sent = await api(`apps/${app.value}/send`, { ...(phone.value ? { phone: phone.value } : {}), ...(email.value ? { email: email.value } : {}) });
+    const sent = await api(`apps/${app.value}/send`, { ...(phone.value ? { phone: phone.value } : {}), ...(email.value ? { email: email.value } : {}), ...(lang.value ? { locale: lang.value } : {}) });
     const appId = app.value;
     const size = list.find((a) => a.id === appId).codeLength;
     const err2 = errorBox();
@@ -181,7 +203,7 @@ async function tryIt() {
   }, err);
   return [
     h('h1', {}, 'Try it'),
-    h('section', { class: 'panel' }, h('form', { onsubmit: send }, h('div', { class: 'fields' }, h('label', {}, 'App', app), h('label', {}, 'Phone', phone, h('small', {}, 'With the country code.')), h('label', {}, 'Email', email)),
+    h('section', { class: 'panel' }, h('form', { onsubmit: send }, h('div', { class: 'fields' }, h('label', {}, 'App', app), h('label', {}, 'Phone', phone, h('small', {}, 'With the country code.')), h('label', {}, 'Email', email), h('label', {}, 'Language', lang)),
       h('p', { class: 'hint' }, 'This sends a real message and counts toward your limits.'), err, h('div', {}, h('button', { class: 'main' }, 'Send code')))),
     step,
     h('section', { class: 'panel' }, h('h2', {}, 'From your own server'), h('pre', {}, `curl ${location.origin}/v1/codes \\

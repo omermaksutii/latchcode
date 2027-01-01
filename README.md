@@ -1,6 +1,6 @@
 # Latchcode
 
-Self-hosted one-time codes over the **official WhatsApp API, SMS and email**. If one channel fails, the next one is tried.
+Self-hosted one-time codes over the **official WhatsApp API, SMS and email**. If a message can't be sent or delivered, the next channel is tried.
 
 [![CI](https://github.com/omermaksutii/latchcode/actions/workflows/ci.yml/badge.svg)](https://github.com/omermaksutii/latchcode/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-123c36)](LICENSE)
 
@@ -19,6 +19,8 @@ npm install
 npm run setup   # writes .env and shows your dashboard password
 npm start
 ```
+
+Or with Docker, without cloning anything: see [Run it in production](#run-it-in-production).
 
 Open http://localhost:4600, create an app and make an API key. You start in dev mode, so codes are printed in the terminal and nothing is sent.
 
@@ -52,6 +54,16 @@ curl http://localhost:4600/v1/codes/verify \
 
 Keep the `id` in the person's session and log in the `phone` or `email` from the second reply. When a request names both, only the one that received the code is returned, because only that one is proven.
 
+`GET /v1/codes/vrf_…` returns the current `status` and `channel`. Poll it while the person waits if you want to show "We sent it by SMS instead".
+
+Optional fields when sending:
+
+| Field | Use |
+|---|---|
+| `locale` | Message language, such as `de` or `de-CH`. See [Languages](#languages). |
+| `channels` | Your own order, such as `["email"]`. A different channel can be used at once, without waiting for the cooldown. |
+| `ip` | The visitor's IP address, for the per-IP limit. |
+
 A **test key** (`lc_test_…`) sends nothing and returns the code as `testCode`, so you can test your login flow. The full API is in [docs/openapi.yaml](docs/openapi.yaml).
 
 ### Errors
@@ -62,42 +74,65 @@ Errors look like `{"error":{"code":"wrong_code","message":"…","attemptsLeft":4
 |---|---|
 | `wrong_code` | Not correct. `attemptsLeft` says how many tries remain. |
 | `expired`, `already_used`, `locked` | This code is finished. Ask for a new one. |
+| `resending` | A new code is on its way by another channel. |
+| `not_delivered` | No channel could deliver it. Ask for a new one. |
 | `cooldown`, `recipient_limit`, `ip_limit`, `app_limit` | Too many codes. Wait `retryAfter` seconds. |
-| `country_not_allowed`, `no_channel` | The app can't send to this recipient. |
+| `country_not_allowed`, `country_paused`, `no_channel` | The app can't send to this recipient. |
 | `send_failed` | Every channel failed. The reason is under Activity in the dashboard. |
 
 ## Set up channels
 
 Fill in the channels you want in `.env`, set `DEV_MODE=false` and restart. Every setting is explained in [.env.example](.env.example).
 
-**WhatsApp.** In Meta's WhatsApp Manager, create a template in the **Authentication** category with a **Copy code** button and wait for approval. You also need a phone number ID and a permanent access token. Meta charges per message. For delivery receipts, set the app secret and verify token, then point Meta's webhook for `messages` to `https://your-domain/webhooks/whatsapp`.
+**WhatsApp.** In Meta's WhatsApp Manager, create a template in the **Authentication** category with a **Copy code** button and wait for approval. You also need a phone number ID and a permanent access token. Meta charges per message. If the template exists in more languages, list them in `WHATSAPP_TEMPLATE_LANGUAGES`.
+
+**Turn on delivery receipts.** Meta often accepts a message and reports only later that the person has no WhatsApp. Set `WHATSAPP_APP_SECRET` and `WHATSAPP_VERIFY_TOKEN`, then point Meta's webhook for `messages` to `https://your-domain/webhooks/whatsapp`. Latchcode then sends a new code on the next channel by itself.
 
 **SMS.** Use Twilio, or point `SMS_HTTP_URL` to your own gateway. It receives `{"to","text"}` with an `X-Latchcode-Signature` header: `sha256=` and the HMAC-SHA256 of `timestamp.body`, where the timestamp is in `X-Latchcode-Timestamp`.
 
 **Email.** Any SMTP server.
 
-Fallback happens when a provider refuses a message or doesn't answer. If a message is accepted but never arrives, offer a "send it another way" button that calls the API again with `"channels":["email"]` once the cooldown ends.
+**When the next channel is used.** When a provider refuses a message, doesn't answer, or WhatsApp reports that it wasn't delivered. Every attempt gets a new code under the same `id`, and the old one stops working. SMS and email have no delivery reports here, so offer a "send it another way" button that calls the API with `"channels":["email"]`.
+
+## Languages
+
+English, Albanian (`sq`), Macedonian (`mk`), German, French, Italian, Spanish and Turkish, for SMS and email. Each app has a main language, used when a request names none or one that isn't supported. An SMS with letters outside the basic SMS alphabet, as in Macedonian, Spanish and Turkish, holds 70 characters instead of 160 and may be billed as two.
+
+## SMS autofill
+
+Set the app's website in the dashboard and SMS messages end with `@example.com #012345`. Phones then offer to fill in the code, and only on that website. In your page, use:
+
+```html
+<input name="code" inputmode="numeric" autocomplete="one-time-code">
+```
+
+## Fraud and alerts
+
+SMS fraud asks your form for thousands of codes to one country and never uses them. Latchcode compares codes sent with codes used, per app and country. When at least 50 finished codes in 24 hours were used less than 10% of the time, it pauses WhatsApp and SMS to that country for that app and tells you. Codes that are still valid and messages that weren't delivered don't count. Email keeps working. Resume a country in the dashboard under **Apps**, and change the numbers with `FRAUD_MIN_CODES` and `FRAUD_MIN_USED_PERCENT`.
+
+Set a Telegram bot, an email address, or both to be told when a country is paused or a channel fails 5 times in a row. You get at most one alert an hour for the same problem, and it never contains a code or a phone number.
 
 ## Run it in production
 
 ```bash
-npm run setup
-# add your channels to .env
-docker compose up -d --build
+curl -O https://raw.githubusercontent.com/omermaksutii/latchcode/main/compose.yaml
+curl -o .env https://raw.githubusercontent.com/omermaksutii/latchcode/main/.env.example
+# fill in LATCHCODE_SECRET (openssl rand -hex 32), ADMIN_PASSWORD and your channels in .env
+docker compose up -d
 ```
 
-It listens on `127.0.0.1:4600`. Put a reverse proxy with HTTPS in front, and set `TRUST_PROXY=true` if it sets `X-Forwarded-For`. The dashboard needs HTTPS in production. Read [SECURITY.md](SECURITY.md) before you go live.
+The image is `ghcr.io/omermaksutii/latchcode`, for Intel/AMD and ARM. It listens on `127.0.0.1:4600`. Put a reverse proxy with HTTPS in front and set `TRUST_PROXY=true`. The dashboard needs HTTPS in production. For a second login step, run `npm run totp`, or `docker compose run --rm latchcode node scripts/totp.ts`. Read [SECURITY.md](SECURITY.md) before you go live.
 
 ## Limits that are on by default
 
 | Limit | Default |
 |---|---|
-| Wait between codes for one recipient | 60 seconds |
+| Wait between codes for one recipient on the same channel | 60 seconds |
 | Codes for one recipient | 5 an hour, 10 a day |
 | Codes for one IP, when you pass `ip` | 20 an hour |
 | Codes for one app | 200 an hour |
 | Wrong tries for one code | 5 |
-| Countries | All, until you set the allowed calling codes |
+| Countries | All, until you set the allowed calling codes. Paused when codes go unused. |
 
 ## Why not a free WhatsApp number?
 
@@ -105,7 +140,11 @@ Some projects send codes from a normal WhatsApp account through an unofficial cl
 
 ## Not included yet
 
-Translated messages, several servers sharing one database, and automatic resending after a failed delivery receipt. Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Several servers sharing one database, and delivery receipts for SMS and email. Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Updating
+
+Stop it, back up the database file, update and start it again. The database is upgraded by itself. What changed is in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

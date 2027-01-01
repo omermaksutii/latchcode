@@ -1,3 +1,6 @@
+import { LOCALES, type Locale } from './i18n.ts';
+import { fromBase32 } from './totp.ts';
+
 export type ChannelName = 'whatsapp' | 'sms' | 'email';
 export const CHANNELS: readonly ChannelName[] = ['whatsapp', 'sms', 'email'];
 
@@ -8,6 +11,8 @@ export interface Config {
   /** Keys the HMAC that protects stored codes. Changing it cancels every pending code. */
   secret: string;
   adminPassword: string;
+  /** Key for the optional second login step. */
+  totpKey: Buffer | null;
   cookieSecure: boolean;
   trustProxy: boolean;
   retentionDays: number;
@@ -15,13 +20,16 @@ export interface Config {
   dev: boolean;
   limits: { cooldownSeconds: number; recipientPerHour: number; recipientPerDay: number; ipPerHour: number; maxAttempts: number };
   whatsapp: null | {
-    phoneNumberId: string; accessToken: string; template: string; language: string; apiVersion: string;
+    phoneNumberId: string; accessToken: string; template: string; language: string; languages: Partial<Record<Locale, string>>; apiVersion: string;
     appSecret: string; verifyToken: string;
   };
   sms: null
     | { provider: 'twilio'; accountSid: string; authToken: string; from: string }
     | { provider: 'http'; url: string; signingSecret: string };
   email: null | { smtpUrl: string; from: string };
+  /** A country is paused when at least `minCodes` finished codes in 24 hours were used less than `minUsedPercent` of the time. 0 turns it off. */
+  fraud: { minCodes: number; minUsedPercent: number };
+  alerts: { telegram: null | { botToken: string; chatId: string }; email: string | null };
 }
 
 type Env = Record<string, string | undefined>;
@@ -52,15 +60,28 @@ export function loadConfig(env: Env): Config {
   if (secret.length < 32) problems.push('LATCHCODE_SECRET must be at least 32 characters. Run "npm run setup".');
   const adminPassword = str('ADMIN_PASSWORD');
   if (adminPassword.length < 12) problems.push('ADMIN_PASSWORD must be at least 12 characters. Run "npm run setup".');
+  let totpKey: Buffer | null = null;
+  if (str('ADMIN_TOTP_SECRET')) {
+    try { totpKey = fromBase32(str('ADMIN_TOTP_SECRET')); } catch { /* reported below */ }
+    if (!totpKey || totpKey.length < 16) problems.push('ADMIN_TOTP_SECRET is not valid. Create one with "npm run totp".');
+  }
   const dev = bool('DEV_MODE');
   const production = env.NODE_ENV === 'production';
   if (dev && production) problems.push('DEV_MODE prints codes to the log, so it cannot be used with NODE_ENV=production.');
+
+  const languages: Partial<Record<Locale, string>> = {};
+  for (const pair of str('WHATSAPP_TEMPLATE_LANGUAGES').split(',').map((p) => p.trim()).filter(Boolean)) {
+    const [, from, to] = /^([a-z]{2}):([a-z]{2,3}(?:_[A-Z]{2})?)$/.exec(pair) ?? [];
+    const locale = LOCALES.find((l) => l === from);
+    if (locale && to) languages[locale] = to;
+    else problems.push(`WHATSAPP_TEMPLATE_LANGUAGES: "${pair}" should look like de:de or en:en_GB, for one of ${LOCALES.join(', ')}.`);
+  }
 
   let whatsapp: Config['whatsapp'] = null;
   if (group(['WHATSAPP_PHONE_NUMBER_ID', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_TEMPLATE'])) {
     whatsapp = {
       phoneNumberId: str('WHATSAPP_PHONE_NUMBER_ID'), accessToken: str('WHATSAPP_ACCESS_TOKEN'),
-      template: str('WHATSAPP_TEMPLATE'), language: str('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US'),
+      template: str('WHATSAPP_TEMPLATE'), language: str('WHATSAPP_TEMPLATE_LANGUAGE', 'en_US'), languages,
       apiVersion: str('WHATSAPP_API_VERSION', 'v24.0'),
       appSecret: str('WHATSAPP_APP_SECRET'), verifyToken: str('WHATSAPP_VERIFY_TOKEN'),
     };
@@ -82,11 +103,17 @@ export function loadConfig(env: Env): Config {
 
   const email = group(['SMTP_URL', 'EMAIL_FROM']) ? { smtpUrl: str('SMTP_URL'), from: str('EMAIL_FROM') } : null;
 
+  const telegram = group(['ALERT_TELEGRAM_BOT_TOKEN', 'ALERT_TELEGRAM_CHAT_ID'])
+    ? { botToken: str('ALERT_TELEGRAM_BOT_TOKEN'), chatId: str('ALERT_TELEGRAM_CHAT_ID') } : null;
+  if (telegram && !/^\d+:[\w-]+$/.test(telegram.botToken)) problems.push('ALERT_TELEGRAM_BOT_TOKEN should look like 123456:ABC-DEF.');
+  const alertEmail = str('ALERT_EMAIL') || null;
+  if (alertEmail && !email) problems.push('ALERT_EMAIL needs SMTP_URL and EMAIL_FROM.');
+
   const config: Config = {
     host: str('HOST', '127.0.0.1'),
     port: int('PORT', 4600, 0, 65535),
     dbPath: str('DATABASE_PATH', './data/latchcode.db'),
-    secret, adminPassword, dev,
+    secret, adminPassword, totpKey, dev,
     cookieSecure: env.COOKIE_SECURE === undefined || env.COOKIE_SECURE === '' ? production : bool('COOKIE_SECURE'),
     trustProxy: bool('TRUST_PROXY'),
     retentionDays: int('RETENTION_DAYS', 7, 1, 365),
@@ -98,6 +125,8 @@ export function loadConfig(env: Env): Config {
       maxAttempts: int('MAX_ATTEMPTS', 5, 1, 10),
     },
     whatsapp, sms, email,
+    fraud: { minCodes: int('FRAUD_MIN_CODES', 50, 0, 1_000_000), minUsedPercent: int('FRAUD_MIN_USED_PERCENT', 10, 1, 90) },
+    alerts: { telegram, email: alertEmail },
   };
   if (problems.length) throw new Error(`Configuration problem:\n  - ${problems.join('\n  - ')}`);
   return config;

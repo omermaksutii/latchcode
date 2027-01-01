@@ -29,12 +29,45 @@ CREATE INDEX IF NOT EXISTS codes_provider ON codes(provider_id);
 CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) STRICT;
 `;
 
+/** Changes since 0.1, applied once and in order. Never edit an entry that was released: add a new one. */
+const MIGRATIONS = [`
+ALTER TABLE apps ADD COLUMN locale TEXT NOT NULL DEFAULT 'en';
+ALTER TABLE apps ADD COLUMN domain TEXT;
+ALTER TABLE codes ADD COLUMN locale TEXT NOT NULL DEFAULT 'en';
+ALTER TABLE codes ADD COLUMN country TEXT;
+ALTER TABLE codes ADD COLUMN requested TEXT;
+ALTER TABLE codes ADD COLUMN remaining TEXT;
+ALTER TABLE codes ADD COLUMN sent_at INTEGER;
+CREATE INDEX codes_country ON codes(app_id, country, created_at);
+CREATE TABLE countries (
+  app_id TEXT NOT NULL REFERENCES apps(id) ON DELETE CASCADE, country TEXT NOT NULL, paused_at INTEGER, resumed_at INTEGER,
+  sent INTEGER NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (app_id, country)
+) STRICT;
+CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
+`];
+
 export function openDb(path: string): Db {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
   db.exec(SCHEMA);
+  migrate(db);
   return db;
+}
+
+function migrate(db: Db): void {
+  const { user_version: version } = db.prepare('PRAGMA user_version').get() as { user_version: number };
+  if (version > MIGRATIONS.length) throw new Error('This database was made by a newer Latchcode. Update Latchcode, or restore an older backup.');
+  for (let v = version; v < MIGRATIONS.length; v++) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`${MIGRATIONS[v]} PRAGMA user_version = ${v + 1};`);
+      db.exec('COMMIT');
+    } catch (e) {
+      db.exec('ROLLBACK');
+      throw e;
+    }
+  }
 }
 
 /** Recipients are personal data: drop them once they are no longer needed for limits or support. */

@@ -9,8 +9,8 @@ jobs:
     timeout-minutes: 10
     strategy: { matrix: { node: [22, 24] } }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: "${{ matrix.node }}", cache: npm }
       - run: npm ci
       - run: npm run typecheck
@@ -20,10 +20,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: docker build -t latchcode .
       - name: Start it and wait until it answers
         run: |
           docker run -d --name lc -p 4600:4600 -e LATCHCODE_SECRET=$(openssl rand -hex 32) -e ADMIN_PASSWORD=$(openssl rand -hex 12) latchcode
           for i in $(seq 1 20); do curl -fs localhost:4600/healthz && exit 0; sleep 1; done
           docker logs lc; exit 1
+      - name: Check the two-step login command
+        run: docker run --rm latchcode node scripts/totp.ts | grep -q ADMIN_TOTP_SECRET=
+      - name: Start compose.yaml with .env.example
+        run: |
+          docker rm -f lc
+          docker tag latchcode "$(docker compose --env-file /dev/null config --no-env-resolution --images)"
+          sed -e "s/^LATCHCODE_SECRET=.*/LATCHCODE_SECRET=$(openssl rand -hex 32)/" -e "s/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=$(openssl rand -hex 12)/" .env.example > .env
+          docker compose up -d --pull never
+          for i in $(seq 1 20); do curl -fs localhost:4600/healthz && exit 0; sleep 1; done
+          docker compose logs; exit 1
