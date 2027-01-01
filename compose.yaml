@@ -1,0 +1,14 @@
+services:
+  latchcode:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      HOST: 0.0.0.0
+      DATABASE_PATH: /data/latchcode.db
+      DEV_MODE: "false"
+    # Only this machine can reach it. Put an HTTPS reverse proxy in front.
+    ports: ["127.0.0.1:4600:4600"]
+    volumes: ["latchcode:/data"]
+volumes:
+  latchcode:

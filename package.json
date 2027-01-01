@@ -1,0 +1,31 @@
+{
+  "name": "latchcode",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Self-hosted one-time codes over the official WhatsApp API, SMS and email, with automatic fallback.",
+  "license": "MIT",
+  "author": "Omer Maksuti",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/omermaksutii/latchcode.git"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.ts",
+    "start": "node --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/main.ts",
+    "dev": "node --watch --disable-warning=ExperimentalWarning --env-file-if-exists=.env src/main.ts",
+    "typecheck": "tsc",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts"
+  },
+  "dependencies": {
+    "nodemailer": "^11.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@types/nodemailer": "^8.0.2",
+    "typescript": "^7.1.2"
+  }
+}

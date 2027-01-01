@@ -1,0 +1,94 @@
+openapi: 3.1.0
+info:
+  title: Latchcode API
+  version: 0.1.0
+  license: { name: MIT, identifier: MIT }
+servers: [{ url: http://localhost:4600 }]
+security: [{ key: [] }]
+paths:
+  /v1/codes:
+    post:
+      summary: Send a code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Send a phone, an email, or both. With both, email can be used as a fallback.
+              properties:
+                phone: { type: string, example: "+38970123456", description: International format with the plus sign. }
+                email: { type: string, format: email }
+                channels: { type: array, items: { $ref: "#/components/schemas/Channel" }, description: "Overrides the app's order. Only channels the app allows." }
+                ip: { type: string, description: "The visitor's IP address, for the per-IP limit." }
+      responses:
+        "201":
+          description: Sent
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, channel, expiresAt, resendAfter]
+                properties:
+                  id: { type: string }
+                  channel: { $ref: "#/components/schemas/Channel" }
+                  expiresAt: { type: string, format: date-time }
+                  resendAfter: { type: integer, description: Seconds until another code can be asked for. }
+                  testCode: { type: string, description: Only with a test key. }
+        "401": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+  /v1/codes/verify:
+    post:
+      summary: Check a code
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, code]
+              properties: { id: { type: string }, code: { type: string, example: "012345" } }
+      responses:
+        "200":
+          description: Correct. Contains only the address the code was sent to.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified, id, channel]
+                properties:
+                  verified: { const: true }
+                  id: { type: string }
+                  channel: { $ref: "#/components/schemas/Channel" }
+                  phone: { type: string }
+                  email: { type: string }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "410": { $ref: "#/components/responses/Error" }
+        "422": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+components:
+  securitySchemes:
+    key: { type: http, scheme: bearer, description: "lc_live_… or lc_test_…" }
+  schemas:
+    Channel: { type: string, enum: [whatsapp, sms, email] }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  retryAfter: { type: integer }
+                  attemptsLeft: { type: integer }
