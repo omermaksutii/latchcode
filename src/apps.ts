@@ -11,6 +11,8 @@ export interface App {
   allowedPrefixes: string[];
   /** Most codes the app may send in an hour: the ceiling on a bill if someone abuses your form. */
   hourlyLimit: number; createdAt: number;
+  /** Most WhatsApp and SMS messages to one country in an hour. 0 is no limit. */
+  countryHourlyLimit: number;
   /** Used when a request names no language, or one we don't have. */
   locale: Locale;
   /** Website that SMS autofill is tied to, such as "example.com". */
@@ -23,12 +25,12 @@ export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex'
 const toApp = (r: Row): App => ({
   id: r.id, name: r.name, channels: JSON.parse(r.channels), codeLength: r.code_length, ttlSeconds: r.ttl_seconds,
   allowedPrefixes: JSON.parse(r.allowed_prefixes), hourlyLimit: r.hourly_limit, createdAt: r.created_at,
-  locale: r.locale, domain: r.domain,
+  locale: r.locale, domain: r.domain, countryHourlyLimit: r.country_hourly_limit,
 });
 
 function parseAppInput(input: Record<string, unknown>, base?: App): Omit<App, 'id' | 'createdAt'> {
   const bad = (message: string) => new ApiError(422, 'invalid_app', message);
-  const int = (key: 'codeLength' | 'ttlSeconds' | 'hourlyLimit', fallback: number, min: number, max: number) => {
+  const int = (key: 'codeLength' | 'ttlSeconds' | 'hourlyLimit' | 'countryHourlyLimit', fallback: number, min: number, max: number) => {
     const v = input[key] ?? base?.[key] ?? fallback;
     if (!Number.isInteger(v) || (v as number) < min || (v as number) > max) throw bad(`${key} must be a whole number from ${min} to ${max}.`);
     return v as number;
@@ -53,6 +55,7 @@ function parseAppInput(input: Record<string, unknown>, base?: App): Omit<App, 'i
   return {
     name: name.trim(), channels, allowedPrefixes, locale, domain,
     codeLength: int('codeLength', 6, 6, 8), ttlSeconds: int('ttlSeconds', 300, 60, 1800), hourlyLimit: int('hourlyLimit', 200, 1, 1_000_000),
+    countryHourlyLimit: int('countryHourlyLimit', 0, 0, 1_000_000),
   };
 }
 
@@ -75,15 +78,15 @@ export function getApp(db: Db, id: string): App {
 export function createApp(db: Db, input: Record<string, unknown>): App {
   const a = parseAppInput(input);
   const id = `app_${randomUUID()}`;
-  db.prepare('INSERT INTO apps (id, name, channels, code_length, ttl_seconds, allowed_prefixes, hourly_limit, created_at, locale, domain) VALUES (?,?,?,?,?,?,?,?,?,?)').run(
-    id, a.name, JSON.stringify(a.channels), a.codeLength, a.ttlSeconds, JSON.stringify(a.allowedPrefixes), a.hourlyLimit, Date.now(), a.locale, a.domain);
+  db.prepare('INSERT INTO apps (id, name, channels, code_length, ttl_seconds, allowed_prefixes, hourly_limit, created_at, locale, domain, country_hourly_limit) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(
+    id, a.name, JSON.stringify(a.channels), a.codeLength, a.ttlSeconds, JSON.stringify(a.allowedPrefixes), a.hourlyLimit, Date.now(), a.locale, a.domain, a.countryHourlyLimit);
   return getApp(db, id);
 }
 
 export function updateApp(db: Db, id: string, input: Record<string, unknown>): App {
   const a = parseAppInput(input, getApp(db, id));
-  db.prepare('UPDATE apps SET name=?, channels=?, code_length=?, ttl_seconds=?, allowed_prefixes=?, hourly_limit=?, locale=?, domain=? WHERE id=?').run(
-    a.name, JSON.stringify(a.channels), a.codeLength, a.ttlSeconds, JSON.stringify(a.allowedPrefixes), a.hourlyLimit, a.locale, a.domain, id);
+  db.prepare('UPDATE apps SET name=?, channels=?, code_length=?, ttl_seconds=?, allowed_prefixes=?, hourly_limit=?, locale=?, domain=?, country_hourly_limit=? WHERE id=?').run(
+    a.name, JSON.stringify(a.channels), a.codeLength, a.ttlSeconds, JSON.stringify(a.allowedPrefixes), a.hourlyLimit, a.locale, a.domain, a.countryHourlyLimit, id);
   return getApp(db, id);
 }
 

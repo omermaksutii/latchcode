@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Latchcode API
-  version: 0.2.0
+  version: 0.3.0
   license: { name: MIT, identifier: MIT }
 servers: [{ url: http://localhost:4600 }]
 security: [{ key: [] }]
@@ -15,7 +15,7 @@ paths:
           application/json:
             schema:
               type: object
-              description: Send a phone, an email, or both. With both, email can be used as a fallback.
+              description: Send a phone, an email, or both. With both, email can be used as a fallback, also when the phone's country isn't allowed, is paused or is over a limit.
               properties:
                 phone: { type: string, example: "+38970123456", description: International format with the plus sign. }
                 email: { type: string, format: email }
@@ -43,6 +43,7 @@ paths:
   /v1/codes/verify:
     post:
       summary: Check a code
+      description: A code that was replaced by a newer one under the same id gives code_replaced and doesn't use up a try.
       requestBody:
         required: true
         content:

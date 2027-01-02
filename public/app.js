@@ -85,9 +85,10 @@ async function overview() {
     h('div', { class: 'head' }, h('h1', {}, 'Last 24 hours')),
     o.dev && h('p', { class: 'note' }, 'Dev mode is on: codes are printed in the terminal, not sent.'),
     o.proxyIgnored && h('p', { class: 'note' }, 'Requests come through a proxy, but TRUST_PROXY is off. Everyone counts as one visitor, so a stranger can lock your login. If the proxy is yours, set TRUST_PROXY=true in .env and restart.'),
-    o.paused.length > 0 && h('div', { class: 'note' }, h('p', {}, `Paused for possible SMS fraud: ${o.paused.map((p) => `${p.country} in ${p.app} (${p.used} of ${p.sent} codes used)`).join(', ')}.`), h('button', { onclick: () => go('apps') }, 'Review in Apps')),
+    o.paused.length > 0 && h('div', { class: 'note' }, h('p', {}, `Paused for possible SMS fraud: ${o.paused.map((p) => `${p.country} in ${p.app} (${p.used} of ${p.sent} used)`).join(', ')}.`), h('button', { onclick: () => go('apps') }, 'Review in Apps')),
     h('section', { class: 'panel' }, h('div', { class: 'figures' },
-      figure(t.sent, 'codes sent'), figure(t.verified, 'verified'), figure(rate, 'of sent codes used'), figure(t.failed, 'could not be sent'))),
+      figure(t.sent, 'codes sent'), figure(t.verified, 'verified'), figure(rate, 'of sent codes used'), figure(t.failed, 'could not be sent')),
+      o.budget && h('p', { class: 'hint' }, `WhatsApp and SMS cost about ${o.budget.spent.toFixed(2)} of the daily budget of ${o.budget.limit.toFixed(2)}.`)),
     h('section', { class: 'panel' }, h('h2', {}, 'Channels'), h('div', { class: 'scroll' }, h('table', {},
       h('thead', {}, h('tr', {}, ['Channel', 'Status', 'Sent', 'Verified'].map((x) => h('th', {}, x)))),
       h('tbody', {}, o.channels.map((c) => h('tr', {}, h('td', {}, CHANNEL[c.name]),
@@ -111,12 +112,13 @@ function appForm(app, done) {
   const length = number(app?.codeLength ?? 6, 6, 8);
   const ttl = number(Math.round((app?.ttlSeconds ?? 300) / 60), 1, 30);
   const cap = number(app?.hourlyLimit ?? 200, 1, 1000000);
+  const countryCap = number(app?.countryHourlyLimit ?? 0, 0, 1000000);
   const locale = h('select', {}, Object.entries(LANGUAGE).map(([v, text]) => h('option', { value: v }, text)));
   locale.value = app?.locale ?? 'en';
   const domain = h('input', { value: app?.domain ?? '', placeholder: 'example.com' });
   const prefixes = h('input', { value: app?.allowedPrefixes.join(' ') ?? '', placeholder: '+389 +383 +49' });
   return h('form', { onsubmit: act(async () => {
-    const body = { name: name.value, channels: order.value.split(','), codeLength: +length.value, ttlSeconds: ttl.value * 60, hourlyLimit: +cap.value, locale: locale.value, domain: domain.value.trim().toLowerCase(), allowedPrefixes: prefixes.value.split(/[\s,]+/).filter(Boolean) };
+    const body = { name: name.value, channels: order.value.split(','), codeLength: +length.value, ttlSeconds: ttl.value * 60, hourlyLimit: +cap.value, countryHourlyLimit: +countryCap.value, locale: locale.value, domain: domain.value.trim().toLowerCase(), allowedPrefixes: prefixes.value.split(/[\s,]+/).filter(Boolean) };
     await api(app ? `apps/${app.id}` : 'apps', body, app ? 'PATCH' : 'POST');
     toast(app ? 'Changes saved' : 'App created');
     await done();
@@ -127,7 +129,8 @@ function appForm(app, done) {
     h('label', {}, 'Code length', length),
     h('label', {}, 'Valid for (minutes)', ttl),
     h('label', {}, 'Most codes per hour', cap, h('small', {}, 'Caps your bill if someone abuses your form.')),
-    h('label', {}, 'Allowed calling codes', prefixes, h('small', {}, 'Empty allows every country.')),
+    h('label', {}, 'Most per country per hour', countryCap, h('small', {}, 'WhatsApp and SMS. 0 is no limit.')),
+    h('label', {}, 'Allowed calling codes', prefixes, h('small', {}, 'Empty allows every country. Other numbers can still use email.')),
     h('label', {}, 'Main language', locale, h('small', {}, 'Used when a request names none.')),
     h('label', {}, 'Website for SMS autofill', domain, h('small', {}, 'Optional. Phones then fill in the code there.'))),
   err, h('div', { class: 'row' }, h('button', { class: 'main' }, app ? 'Save changes' : 'Create app')));
@@ -152,7 +155,7 @@ async function apps() {
       h('td', {}, h('button', { class: 'bad', onclick: act(async () => { if (!confirm(`Revoke ${k.hint}? Anything using it stops working at once.`)) return; await api(`keys/${k.id}`, null, 'DELETE'); toast('Key revoked'); await refresh(); }) }, 'Revoke')))));
     return h('section', { class: 'panel' },
       h('div', { class: 'row between' }, h('h2', {}, app.name), h('div', { class: 'row' }, h('button', { onclick: makeKey('live') }, 'New live key'), h('button', { onclick: makeKey('test') }, 'New test key'))),
-      app.paused.map((p) => h('div', { class: 'note row between' }, h('p', {}, h('strong', {}, `${p.country} is paused. `), `Only ${p.used} of ${p.sent} codes were used, which looks like SMS fraud.`),
+      app.paused.map((p) => h('div', { class: 'note row between' }, h('p', {}, h('strong', {}, `${p.country} is paused. `), `Only ${p.used} of ${p.sent} were used, which looks like SMS fraud.`),
         h('button', { onclick: act(async () => { await api(`apps/${app.id}/resume`, { country: p.country }); toast(`${p.country} resumed`); await refresh(); }) }, 'Resume'))),
       secret,
       h('div', { class: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, ['API key', 'Created', 'Last used', ''].map((x) => h('th', {}, x)))), keys)),

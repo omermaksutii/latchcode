@@ -9,10 +9,10 @@ import { after, test } from 'node:test';
 import { createApp, createKey } from '../src/apps.ts';
 import { createAlerts } from '../src/alerts.ts';
 import { createCodeService } from '../src/codes.ts';
-import { createChannels, SendError, type Channels, type Message } from '../src/channels.ts';
+import { createChannels, SendError, smsParts, type Channels, type Message } from '../src/channels.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { openDb, purge } from '../src/db.ts';
-import { callingCode, mask, parseEmail, parsePhone } from '../src/recipient.ts';
+import { callingCode, mask, numberRange, parseEmail, parsePhone } from '../src/recipient.ts';
 import { LOCALES } from '../src/i18n.ts';
 import { createHttpServer } from '../src/server.ts';
 import { checkTotp, fromBase32, toBase32, totp } from '../src/totp.ts';
@@ -105,7 +105,7 @@ test('falls back to the next channel with a new code, and reports only what was 
   } });
   const s = await t.call('/v1/codes', { phone: PHONE, email: 'Ana@Example.com' });
   assert.equal(s.body.channel, 'email');
-  if (first !== second) assert.equal((await t.call('/v1/codes/verify', { id: s.body.id, code: first })).body.error.code, 'wrong_code');
+  if (first !== second) assert.equal((await t.call('/v1/codes/verify', { id: s.body.id, code: first })).body.error.code, 'code_replaced');
   const ok = (await t.call('/v1/codes/verify', { id: s.body.id, code: second })).body;
   assert.equal(ok.email, 'ana@example.com');
   assert.equal(ok.phone, undefined);
@@ -320,7 +320,12 @@ test('a failed receipt sends a new code on the next channel, under the same id',
   await t.codes.idle();
   assert.deepEqual(t.sent.map((m) => m.channel), ['whatsapp', 'sms']);
   assert.deepEqual([(await t.call(`/v1/codes/${id}`)).body].map((s) => [s.channel, s.status]), [['sms', 'sent']]);
-  if (old !== t.sent[1]!.code) assert.equal((await t.call('/v1/codes/verify', { id, code: old })).body.error.attemptsLeft, 3, 'old code is dead and earlier tries still count');
+  if (old !== t.sent[1]!.code) {
+    for (let i = 0; i < 8; i++) {
+      const { error } = (await t.call('/v1/codes/verify', { id, code: old })).body;
+      assert.deepEqual([error.code, error.attemptsLeft], ['code_replaced', 4], 'the old code is dead but costs no try, and earlier tries still count');
+    }
+  }
   assert.equal((await t.call('/v1/codes/verify', { id, code: t.sent[1]!.code })).body.channel, 'sms');
 });
 
@@ -560,4 +565,165 @@ test('an alert that cannot be delivered breaks nothing and keeps the bot token o
   await alerts.idle();
   assert.deepEqual(logs, ['[alert] not delivered: telegram: could not connect']);
   assert.throws(() => loadConfig({ ...BASE, ALERT_EMAIL: 'me@example.com' }), /ALERT_EMAIL needs/);
+});
+
+// ── 0.3 ──
+
+const DAY = 86_400_000;
+const PRICES = { WHATSAPP_PRICES: '0.02', SMS_PRICES: '0.10,+49:0.05,+4915:0.04' };
+const asker = (t: Awaited<ReturnType<typeof start>>) => async (phone: string, more = {}) => {
+  const r = await t.call('/v1/codes', { phone, ...more });
+  return r.body.error?.code ?? r.body.channel;
+};
+const spent = (t: Awaited<ReturnType<typeof start>>) => t.db.prepare('SELECT COALESCE(SUM(cost), 0) n FROM messages').get()!.n;
+
+test('a country limit counts messages, leaves email and other countries alone, and ends', async () => {
+  const t = await start({ env: TELEGRAM, app: { countryHourlyLimit: 2 } });
+  const ask = asker(t);
+  assert.deepEqual(await Promise.all([1, 2, 3, 4].map((i) => ask(`+3897000000${i}`))).then((r) => r.sort()), ['country_limit', 'country_limit', 'whatsapp', 'whatsapp']);
+  const no = await t.call('/v1/codes', { phone: '+38970000009' });
+  assert.equal(no.status, 429);
+  assert.ok(no.body.error.retryAfter > 3500 && no.body.error.retryAfter <= 3600);
+  assert.equal(await ask('+38970000009', { email: 'a@example.com' }), 'email');
+  assert.equal(await ask('+4915112345678'), 'whatsapp');
+  assert.deepEqual(t.notices, ['Latchcode: Acme reached its limit of 2 messages an hour to +389.']);
+  t.db.prepare('UPDATE messages SET created_at = created_at - 3600000').run();
+  assert.equal(await ask('+38970000008'), 'whatsapp');
+});
+
+test('a fallback also stops at the country limit', async () => {
+  const t = await start({ app: { countryHourlyLimit: 1 }, channels: { whatsapp: async () => { throw new SendError('whatsapp: timed out'); }, sms: async () => null, email: async () => null } });
+  const ask = asker(t);
+  assert.equal(await ask('+38970000001', { email: 'a@example.com' }), 'email');
+  assert.match(String(t.db.prepare('SELECT error FROM codes').get()!.error), /sms: country limit/);
+});
+
+test('the daily budget warns at half, holds for parallel requests and then uses email', async () => {
+  const t = await start({ env: { ...TELEGRAM, ...PRICES, DAILY_BUDGET: '0.10' } });
+  const ask = asker(t);
+  const rs = await Promise.all(Array.from({ length: 12 }, (_, i) => ask(`+389700000${10 + i}`)));
+  assert.equal(rs.filter((r) => r === 'whatsapp').length, 5);
+  assert.equal(rs.filter((r) => r === 'budget_reached').length, 7);
+  assert.equal(spent(t), 100_000);
+  assert.equal(t.notices.length, 2);
+  assert.match(t.notices[0]!, /Half of the daily budget of 0.1/);
+  assert.match(t.notices[1]!, /used up/);
+  assert.equal(await ask('+38970000099', { email: 'a@example.com' }), 'email');
+  const Cookie = (await t.call('/admin/login', { password: BASE.ADMIN_PASSWORD })).headers.get('set-cookie')!.split(';')[0]!;
+  assert.deepEqual((await t.call('/admin/overview', undefined, { headers: { Cookie } })).body.budget, { limit: 0.1, spent: 0.1 });
+  // Deleting an app must not hand its spending back.
+  await t.call(`/admin/apps/${t.app.id}`, undefined, { method: 'DELETE', headers: { Cookie } });
+  assert.equal(spent(t), 100_000);
+});
+
+test('a cheaper channel is still used when the dearer one no longer fits', async () => {
+  const t = await start({ env: { ...PRICES, DAILY_BUDGET: '0.05' }, app: { channels: ['sms', 'whatsapp'] } });
+  assert.equal(await asker(t)(PHONE), 'whatsapp');
+});
+
+test('prices: longest calling code wins, long SMS count more, refused and undelivered messages are free', async () => {
+  const cost = async (phone: string, more = {}) => {
+    const t = await start({ env: PRICES });
+    await t.call('/v1/codes', { phone, channels: ['sms'], ...more });
+    return spent(t);
+  };
+  assert.equal(await cost('+38970123456'), 100_000);
+  assert.equal(await cost('+4930123456'), 50_000);
+  assert.equal(await cost('+4915112345678'), 40_000);
+  assert.equal(await cost('+38970123456', { locale: 'mk' }), 200_000);
+
+  for (const [refused, expected] of [[true, 0], [false, 100_000]] as const) {
+    const t = await start({ env: PRICES, channels: { sms: async () => { throw new SendError('twilio: HTTP 400', refused); } } });
+    await t.call('/v1/codes', { phone: PHONE });
+    assert.equal(spent(t), expected);
+  }
+  const t = await start({ env: { ...META, ...PRICES } });
+  await t.call('/v1/codes', { phone: PHONE });
+  await receipt(t, 'whatsapp-1', 'failed', 131026);
+  await t.codes.idle();
+  assert.equal(spent(t), 100_000, 'only the SMS is left');
+});
+
+test('SMS parts follow the SMS alphabet', () => {
+  const m = (appName: string): Message => ({ to: PHONE, code: '123456', appName, minutes: 5, locale: 'en', domain: null });
+  const fixed = 75;
+  assert.equal(smsParts(m('a'.repeat(160 - fixed + 4))), smsParts(m('a')), 'up to 160 is one');
+  assert.equal(smsParts(m('a'.repeat(200))), 2);
+  assert.equal(smsParts(m('ш')), 2);
+  assert.equal(smsParts(m('Jürgen')), 1);
+});
+
+test('budget mistakes stop the server', () => {
+  assert.throws(() => loadConfig({ ...BASE, ...META, DAILY_BUDGET: '20' }), /needs a price for everywhere in WHATSAPP_PRICES/);
+  assert.throws(() => loadConfig({ ...BASE, ...META, DAILY_BUDGET: '20', WHATSAPP_PRICES: '+49:0.1' }), /needs a price for everywhere/);
+  assert.throws(() => loadConfig({ ...BASE, DAILY_BUDGET: '-5' }), /DAILY_BUDGET must be/);
+  for (const bad of ['1,2', '49:0.1', 'abc', '0.1,+49:x', '1.2.3']) assert.throws(() => loadConfig({ ...BASE, SMS_PRICES: bad }), /SMS_PRICES/);
+  assert.equal(loadConfig({ ...BASE, DAILY_BUDGET: '12.50' }).dailyBudget, 12_500_000);
+});
+
+test('a block of numbers is paused before its country, and one person cannot cause it', async () => {
+  const t = await start({ env: TELEGRAM });
+  const ask = asker(t);
+  const add = (phone: string, status = 'sent') => t.db.prepare(`INSERT INTO codes (id, app_id, mode, phone, country, range, channel, status, created_at, expires_at) VALUES (?, ?, 'live', ?, '+880', ?, 'sms', ?, ?, 1)`)
+    .run(`x${Math.random()}`, t.app.id, phone, numberRange(phone), status, Date.now() - 600_000);
+  for (let i = 0; i < 30; i++) add('+8801712340001');
+  assert.equal(await ask('+8801712345678'), 'whatsapp', 'one number, many codes');
+  for (let i = 0; i < 9; i++) add(`+880171234100${i}`);
+  assert.equal(await ask('+8801712345679'), 'country_paused');
+  assert.equal(await ask('+8801712345679', { email: 'a@example.com' }), 'email');
+  assert.equal(await ask('+8801799345678'), 'whatsapp', 'the rest of the country still works');
+  assert.match(t.notices[0]!, /numbers starting with \+880171234 are paused for Acme: only 0 of the last 10 numbers/);
+  t.codes.resume(t.app, '+880171234');
+  assert.equal(await ask('+8801712345680'), 'whatsapp');
+});
+
+test('number ranges', () => {
+  assert.equal(numberRange('+38970123456'), '+3897012');
+  assert.equal(numberRange('+12125550100'), '+1212555');
+  assert.equal(numberRange('+3891234'), null);
+});
+
+test('an unusually busy hour is reported, but not on the first day or when it is normal', async () => {
+  for (const [name, days, perHour, alert] of [['new', 0, 0, false], ['normal', 7, 12, false], ['busy', 7, 4, true], ['usually quiet', 7, 0, true]] as const) {
+    const t = await start({ env: TELEGRAM, app: { hourlyLimit: 1000 } });
+    const now = Date.now();
+    t.db.prepare("UPDATE meta SET value = ? WHERE key = 'messages_since'").run(now - days * DAY - 7_200_000);
+    t.db.prepare('UPDATE apps SET created_at = 1').run();
+    const add = t.db.prepare("INSERT INTO messages (app_id, country, cost, created_at) VALUES (?, '+389', 0, ?)");
+    for (let d = 1; d <= days; d++) {
+      for (let i = 0; i < perHour; i++) add.run(t.app.id, now - d * DAY - 600_000);
+      // A rush at another time of day says nothing about this hour.
+      for (let i = 0; i < 50; i++) add.run(t.app.id, now - d * DAY - 5 * 3_600_000);
+    }
+    for (let i = 0; i < 28; i++) add.run(t.app.id, now - 60_000);
+    await asker(t)('+38970000001');
+    assert.equal(t.notices.length, 0, `${name}: 29 is under the minimum`);
+    await asker(t)('+38970000002');
+    assert.equal(t.notices.length, alert ? 1 : 0, name);
+    if (alert) assert.match(t.notices[0]!, new RegExp(`Acme sent 30 WhatsApp and SMS messages in the last hour.*about ${perHour}\\.`));
+  }
+});
+
+test('a number outside the allowed countries can still use email', async () => {
+  const t = await start({ app: { allowedPrefixes: ['+389'] } });
+  const ask = asker(t);
+  assert.equal(await ask('+4915112345678'), 'country_not_allowed');
+  assert.equal(await ask('+4915112345678', { email: 'a@example.com' }), 'email');
+  assert.equal(await ask('+4915112345678', { email: 'b@example.com', channels: ['sms'] }), 'country_not_allowed');
+  assert.deepEqual(t.sent.map((m) => m.channel), ['email']);
+});
+
+test('a 0.2 database keeps its codes and apps', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'latchcode-'));
+  const path = join(dir, 'old.db');
+  const db = openDb(path);
+  const app = createApp(db, { name: 'Old' });
+  db.exec(`DROP INDEX codes_range; DROP TABLE messages; DELETE FROM meta; ALTER TABLE apps DROP COLUMN country_hourly_limit;
+    ALTER TABLE codes DROP COLUMN range; ALTER TABLE codes DROP COLUMN old_hashes; ALTER TABLE codes DROP COLUMN message_id; PRAGMA user_version = 1;`);
+  db.close();
+  const again = openDb(path);
+  assert.deepEqual({ ...again.prepare('SELECT id, country_hourly_limit n FROM apps').get() }, { id: app.id, n: 0 });
+  assert.ok(Number(again.prepare("SELECT value FROM meta WHERE key = 'messages_since'").get()!.value) > 1.7e12);
+  again.close();
+  rmSync(dir, { recursive: true });
 });

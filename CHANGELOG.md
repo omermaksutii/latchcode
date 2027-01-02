@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+Most of this comes from feedback on Reddit. Thank you.
+
+**Added**
+- A code from a message that arrives late gives `code_replaced` and no longer uses up a try.
+- A limit per country per hour, for each app.
+- `DAILY_BUDGET` for WhatsApp and SMS, with your own prices. You are told at half and at the end, and then only email is used.
+- An alert when an hour is far busier than usual for that time of day.
+- A block of 10,000 numbers can be paused without pausing its whole country.
+- Caddy and nginx examples.
+
+**Changed**
+- When a phone's country isn't allowed and the request also names an email, the code goes to the email. Before, the request was refused.
+- `POST /v1/codes/verify` can return `code_replaced`. `POST /v1/codes` can return `country_limit` and `budget_reached`.
+- Number ranges are paused by default when codes go unused. Set `FRAUD_RANGE_MIN_NUMBERS=0` to turn it off.
+
+The database is upgraded at the first start. Back it up first: 0.2 can't open it afterwards.
+
 ## 0.2.0
 
 **Added**
