@@ -37,3 +37,9 @@ export function callingCode(phone: string): string {
   if (d[0] === '7') return '+7';
   return `+${d.slice(0, TWO_DIGITS.has(d.slice(0, 2)) ? 2 : 3)}`;
 }
+
+/** The block of 10,000 numbers a number is in: everything but its last four digits. Null when that says no more than the country. */
+export function numberRange(phone: string): string | null {
+  const range = phone.slice(0, -4);
+  return range.length > callingCode(phone).length ? range : null;
+}

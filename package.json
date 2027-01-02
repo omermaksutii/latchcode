@@ -1,6 +1,6 @@
 {
   "name": "latchcode",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Self-hosted one-time codes over the official WhatsApp API, SMS and email, with automatic fallback.",
   "license": "MIT",

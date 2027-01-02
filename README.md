@@ -73,10 +73,12 @@ Errors look like `{"error":{"code":"wrong_code","message":"…","attemptsLeft":4
 | Code | Meaning |
 |---|---|
 | `wrong_code` | Not correct. `attemptsLeft` says how many tries remain. |
+| `code_replaced` | An older code, from a message that arrived late. Tell the person to check the latest one. It doesn't use up a try. |
 | `expired`, `already_used`, `locked` | This code is finished. Ask for a new one. |
 | `resending` | A new code is on its way by another channel. |
 | `not_delivered` | No channel could deliver it. Ask for a new one. |
 | `cooldown`, `recipient_limit`, `ip_limit`, `app_limit` | Too many codes. Wait `retryAfter` seconds. |
+| `country_limit`, `budget_reached` | Too many messages to that country, or the daily budget is used up. Offer email. |
 | `country_not_allowed`, `country_paused`, `no_channel` | The app can't send to this recipient. |
 | `send_failed` | Every channel failed. The reason is under Activity in the dashboard. |
 
@@ -92,7 +94,7 @@ Fill in the channels you want in `.env`, set `DEV_MODE=false` and restart. Every
 
 **Email.** Any SMTP server.
 
-**When the next channel is used.** When a provider refuses a message, doesn't answer, or WhatsApp reports that it wasn't delivered. Every attempt gets a new code under the same `id`, and the old one stops working. SMS and email have no delivery reports here, so offer a "send it another way" button that calls the API with `"channels":["email"]`.
+**When the next channel is used.** When a provider refuses a message, doesn't answer, or WhatsApp reports that it wasn't delivered. Every attempt gets a new code under the same `id`, and the old one stops working. If the old message arrives late and its code is typed in, the reply is `code_replaced` and no try is lost. SMS and email have no delivery reports here, so offer a "send it another way" button that calls the API with `"channels":["email"]`.
 
 ## Languages
 
@@ -110,7 +112,22 @@ Set the app's website in the dashboard and SMS messages end with `@example.com #
 
 SMS fraud asks your form for thousands of codes to one country and never uses them. Latchcode compares codes sent with codes used, per app and country. When at least 50 finished codes in 24 hours were used less than 10% of the time, it pauses WhatsApp and SMS to that country for that app and tells you. Codes that are still valid and messages that weren't delivered don't count. Email keeps working. Resume a country in the dashboard under **Apps**, and change the numbers with `FRAUD_MIN_CODES` and `FRAUD_MIN_USED_PERCENT`.
 
-Set a Telegram bot, an email address, or both to be told when a country is paused or a channel fails 5 times in a row. You get at most one alert an hour for the same problem, and it never contains a code or a phone number.
+**Number ranges.** Fraud often uses one block of numbers. When 10 different numbers in the same block of 10,000 got codes and less than 10% of them used one, only that block is paused. Change it with `FRAUD_RANGE_MIN_NUMBERS`.
+
+**Country limit.** Set the most messages per country per hour for each app in the dashboard.
+
+**Daily budget.** Set `DAILY_BUDGET` and your prices, and WhatsApp and SMS stop when the next message wouldn't fit. The cost is counted before a message is sent, so requests that arrive together can't go over. It covers the last 24 hours and all apps. It is an estimate from your prices, so set a spending limit at your provider too.
+
+In all these cases, a request that also names an `email` is sent there instead. The same goes for numbers outside your allowed countries, so send both when you have both.
+
+Set a Telegram bot, an email address, or both to be told when:
+
+- a country or number range is paused, or a country reaches its limit
+- half of the daily budget is used, and when all of it is
+- an hour has at least 30 messages and 3 times the usual number for that time of day, compared with the past week (from the second day on)
+- a channel fails 5 times in a row
+
+ You get at most one alert an hour for the same problem, and it never contains a code or a phone number.
 
 ## Run it in production
 
@@ -121,7 +138,27 @@ curl -o .env https://raw.githubusercontent.com/omermaksutii/latchcode/main/.env.
 docker compose up -d
 ```
 
-The image is `ghcr.io/omermaksutii/latchcode`, for Intel/AMD and ARM. It listens on `127.0.0.1:4600`. Put a reverse proxy with HTTPS in front and set `TRUST_PROXY=true`. The dashboard needs HTTPS in production. For a second login step, run `npm run totp`, or `docker compose run --rm latchcode node scripts/totp.ts`. Read [SECURITY.md](SECURITY.md) before you go live.
+The image is `ghcr.io/omermaksutii/latchcode`, for Intel/AMD and ARM. It listens on `127.0.0.1:4600`. Put a reverse proxy with HTTPS in front and set `TRUST_PROXY=true`. The dashboard needs HTTPS in production.
+
+With Caddy, this is the whole file, and it gets the certificate by itself:
+
+```
+codes.example.com {
+	reverse_proxy 127.0.0.1:4600
+}
+```
+
+With nginx, inside your HTTPS `server` block:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4600;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+}
+```
+
+For a second login step, run `npm run totp`, or `docker compose run --rm latchcode node scripts/totp.ts`. Read [SECURITY.md](SECURITY.md) before you go live.
 
 ## Limits that are on by default
 
@@ -131,8 +168,14 @@ The image is `ghcr.io/omermaksutii/latchcode`, for Intel/AMD and ARM. It listens
 | Codes for one recipient | 5 an hour, 10 a day |
 | Codes for one IP, when you pass `ip` | 20 an hour |
 | Codes for one app | 200 an hour |
-| Wrong tries for one code | 5 |
+| Wrong tries for one code | 5. A replaced code doesn't count. |
+| A code is valid for | 5 minutes |
 | Countries | All, until you set the allowed calling codes. Paused when codes go unused. |
+| Number ranges | Paused when codes go unused |
+| Messages to one country | No limit until you set one |
+| Daily budget | None until you set one |
+
+Codes are stored only as a keyed hash. Phone numbers and emails are readable in the database and deleted after 7 days.
 
 ## Why not a free WhatsApp number?
 

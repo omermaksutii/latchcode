@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Alerts } from './alerts.ts';
 import { authenticate, createApp, createKey, deleteApp, getApp, listApps, revokeKey, sha256, updateApp } from './apps.ts';
 import type { Channels } from './channels.ts';
-import { isReceipt, type CodeService } from './codes.ts';
+import { isReceipt, spentToday, type CodeService } from './codes.ts';
 import { CHANNELS, type Config } from './config.ts';
 import type { Db } from './db.ts';
 import { ApiError } from './errors.ts';
@@ -123,6 +123,7 @@ export function createHttpServer({ db, config, channels, codes, alerts, log = co
         return { name, ready: Boolean(channels[name]), sent: row?.sent ?? 0, verified: row?.verified ?? 0 };
       }),
       receipts: Boolean(config.whatsapp?.appSecret), dev: config.dev,
+      budget: config.dailyBudget ? { limit: config.dailyBudget / 1e6, spent: spentToday(db) / 1e6 } : null,
       alerts: alerts.enabled, twoStep: Boolean(config.totpKey), proxyIgnored,
       paused: db.prepare('SELECT a.name app, c.country, c.sent, c.used FROM countries c JOIN apps a ON a.id = c.app_id WHERE c.paused_at IS NOT NULL ORDER BY c.paused_at').all(),
     };

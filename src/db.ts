@@ -44,6 +44,20 @@ CREATE TABLE countries (
   sent INTEGER NOT NULL, used INTEGER NOT NULL, PRIMARY KEY (app_id, country)
 ) STRICT;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
+`, `
+ALTER TABLE apps ADD COLUMN country_hourly_limit INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE codes ADD COLUMN range TEXT;
+ALTER TABLE codes ADD COLUMN old_hashes TEXT;
+ALTER TABLE codes ADD COLUMN message_id INTEGER;
+CREATE INDEX codes_range ON codes(app_id, range, created_at);
+-- One row for each WhatsApp or SMS message, for spending and volume. It holds no recipient, and outlives a deleted app on purpose.
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY, app_id TEXT NOT NULL, country TEXT NOT NULL, cost INTEGER NOT NULL, created_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX messages_created ON messages(created_at, cost);
+CREATE INDEX messages_app ON messages(app_id, created_at);
+CREATE INDEX messages_country ON messages(app_id, country, created_at);
+INSERT INTO meta VALUES ('messages_since', CAST(strftime('%s', 'now') AS INTEGER) * 1000);
 `];
 
 export function openDb(path: string): Db {
@@ -73,5 +87,7 @@ function migrate(db: Db): void {
 /** Recipients are personal data: drop them once they are no longer needed for limits or support. */
 export function purge(db: Db, retentionDays: number, now = Date.now()): void {
   db.prepare('DELETE FROM codes WHERE created_at < ?').run(now - retentionDays * 86_400_000);
+  // Kept for the usual volume of the past week, whatever the retention is.
+  db.prepare('DELETE FROM messages WHERE created_at < ?').run(now - 8 * 86_400_000);
   db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now);
 }

@@ -9,13 +9,27 @@ export type Send = (m: Message) => Promise<string | null>;
 export type Channels = Partial<Record<ChannelName, Send>>;
 
 /** Carries only what is safe to log: never the provider's raw reply, which can echo the message. */
-export class SendError extends Error {}
+export class SendError extends Error {
+  /** The provider clearly said no, so the message isn't billed. After a timeout we can't know. */
+  readonly refused: boolean;
+  constructor(message: string, refused = false) { super(message); this.refused = refused; }
+}
 
 const TIMEOUT_MS = 10_000;
 
 const words = (m: Message) => ({ code: m.code, app: m.appName, min: m.minutes });
 /** The last line lets phones fill in the code, and only on that website: https://wicg.github.io/sms-one-time-codes/ */
 const smsText = (m: Message) => `${texts(m.locale).sms(words(m))}${m.domain ? `\n\n@${m.domain} #${m.code}` : ''}`;
+const GSM = /^[@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&'()*+,\-./0-9:;<=>?¡A-ZÄÖÑÜ§¿a-zäöñüà^{}\\[~\]|€]*$/;
+/** How many messages an SMS is billed as. */
+export function smsParts(m: Message): number {
+  const text = smsText(m);
+  const gsm = GSM.test(text);
+  // These take two places in the SMS alphabet.
+  const length = text.length + (gsm ? text.match(/[\^{}\\[~\]|€]/g)?.length ?? 0 : 0);
+  const [one, many] = gsm ? [160, 153] : [70, 67];
+  return length <= one ? 1 : Math.ceil(length / many);
+}
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 export async function post(fetcher: typeof fetch, name: string, url: string, init: RequestInit): Promise<Record<string, any>> {
@@ -28,7 +42,7 @@ export async function post(fetcher: typeof fetch, name: string, url: string, ini
   const body = (await res.json().catch(() => ({}))) as Record<string, any> | null;
   if (!res.ok) {
     const code = body?.error?.code ?? body?.code;
-    throw new SendError(`${name}: HTTP ${res.status}${Number.isInteger(code) ? `, error ${code}` : ''}`);
+    throw new SendError(`${name}: HTTP ${res.status}${Number.isInteger(code) ? `, error ${code}` : ''}`, res.status >= 400 && res.status < 500 && res.status !== 408);
   }
   return body ?? {};
 }
